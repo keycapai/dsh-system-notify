@@ -1,5 +1,9 @@
 # dsh-system-notify
 
+## 预览
+
+![dsh-system-notify](docs/preview.svg)
+
 > 用**操作系统**通知你 agent 的状态。不在应用内弹任何浮层。
 
 [![npm](https://img.shields.io/npm/v/dsh-system-notify.svg)](https://www.npmjs.com/package/dsh-system-notify)
