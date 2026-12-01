@@ -12,6 +12,7 @@ import test from 'node:test';
 import {
   DEFAULTS,
   TEXTS,
+  createSubagentTracker,
   escapeApple,
   escapePowerShell,
   escapeXml,
@@ -162,4 +163,148 @@ test('windowsBalloonScript stays a single-quoted PowerShell string', () => {
   const script = windowsBalloonScript("it's", 'body');
   assert.match(script, /ShowBalloonTip/);
   assert.ok(script.includes("it''s"), 'the apostrophe is doubled, not escaped with a backslash');
+});
+
+test('subagent tracker holds a turn until its children settle', async (t) => {
+  const run = (overrides) => ({ runId: 'r1', provider: 'local', parentSessionId: 'p', id: 'c', local: true, ...overrides });
+
+  await t.test('a session with no published child is free', () => {
+    const tracker = createSubagentTracker();
+    assert.equal(tracker.pendingWork('p'), false);
+    tracker.defer('p', 1000);
+    assert.deepEqual(tracker.releaseSettled(), [{ sessionId: 'p', startedAt: 1000, heldAt: 1000 }]);
+  });
+
+  await t.test('a live child keeps the parent pending and the release is timed from the turn start', () => {
+    const tracker = createSubagentTracker();
+    tracker.start(run({}));
+    assert.equal(tracker.pendingWork('p'), true);
+    tracker.defer('p', 1000);
+    assert.deepEqual(tracker.releaseSettled(), [], 'still waiting on the child');
+    tracker.end(run({}));
+    assert.equal(tracker.pendingWork('p'), false);
+    assert.deepEqual(tracker.releaseSettled(), [{ sessionId: 'p', startedAt: 1000, heldAt: 1000 }]);
+    assert.deepEqual(tracker.releaseSettled(), [], 'released only once');
+  });
+
+  await t.test('the last of several children is the one that releases', () => {
+    const tracker = createSubagentTracker();
+    tracker.start(run({ runId: 'r1', id: 'c1' }));
+    tracker.start(run({ runId: 'r2', id: 'c2' }));
+    tracker.defer('p', 1000);
+    tracker.end(run({ runId: 'r1', id: 'c1' }));
+    assert.deepEqual(tracker.releaseSettled(), [], 'c2 is still running');
+    tracker.end(run({ runId: 'r2', id: 'c2' }));
+    assert.deepEqual(tracker.releaseSettled(), [{ sessionId: 'p', startedAt: 1000, heldAt: 1000 }]);
+  });
+
+  await t.test('a grandchild keeps the root pending after the child run settled', () => {
+    const tracker = createSubagentTracker();
+    tracker.start(run({ runId: 'r1', parentSessionId: 'p', id: 'c' }));
+    tracker.start(run({ runId: 'r2', parentSessionId: 'c', id: 'g' }));
+    tracker.end(run({ runId: 'r1', parentSessionId: 'p', id: 'c' }));
+    assert.equal(tracker.pendingWork('p'), true, 'the lineage survives the settled child');
+    assert.equal(tracker.pendingWork('c'), true);
+    tracker.defer('p', 1000);
+    assert.deepEqual(tracker.releaseSettled(), []);
+    tracker.end(run({ runId: 'r2', parentSessionId: 'c', id: 'g' }));
+    assert.equal(tracker.pendingWork('p'), false);
+    assert.deepEqual(tracker.releaseSettled(), [{ sessionId: 'p', startedAt: 1000, heldAt: 1000 }]);
+  });
+
+  await t.test('an unrelated session never blocks another', () => {
+    const tracker = createSubagentTracker();
+    tracker.start(run({ parentSessionId: 'other', id: 'x' }));
+    assert.equal(tracker.pendingWork('p'), false);
+    assert.equal(tracker.pendingWork('other'), true);
+  });
+
+  await t.test('a fresh turn drops the held announcement', () => {
+    const tracker = createSubagentTracker();
+    tracker.start(run({}));
+    tracker.defer('p', 1000);
+    tracker.clearDeferred('p');
+    tracker.end(run({}));
+    assert.deepEqual(tracker.releaseSettled(), [], 'the superseded turn stays silent');
+    assert.deepEqual(tracker.held(), []);
+  });
+
+  await t.test('an end without a start is a harmless no-op', () => {
+    const tracker = createSubagentTracker();
+    tracker.start(run({ runId: 'r1', id: 'c1' }));
+    tracker.defer('p', 1000);
+    tracker.end({ runId: 'ghost', parentSessionId: 'p', id: 'zz' });
+    assert.deepEqual(tracker.releaseSettled(), [], 'the real child still holds the turn');
+  });
+
+  await t.test('unknown payload shapes still identify the pair', () => {
+    const tracker = createSubagentTracker();
+    tracker.start({ parent: { sessionId: 'p' }, child: { id: 'c' } });
+    assert.equal(tracker.pendingWork('p'), true);
+    tracker.end({ parentSessionId: 'p', id: 'c' });
+    assert.equal(tracker.pendingWork('p'), false, 'the runId falls back to parent>child on both sides');
+  });
+
+  await t.test('a cycle in a hostile lineage terminates', () => {
+    const tracker = createSubagentTracker();
+    tracker.start({ runId: 'r1', parentSessionId: 'a', id: 'b' });
+    tracker.start({ runId: 'r2', parentSessionId: 'b', id: 'a' });
+    assert.equal(tracker.pendingWork('zzz'), false);
+  });
+});
+
+test('subagent tracker drops announcements for stopped turns', async (t) => {
+  const run = (overrides) => ({ runId: 'r1', provider: 'local', parentSessionId: 'p', id: 'c', local: true, ...overrides });
+
+  await t.test('a stopped turn is consumed once and never announced', () => {
+    const tracker = createSubagentTracker();
+    tracker.abort('p', 5000);
+    assert.equal(tracker.takeAbort('p'), 5000);
+    assert.equal(tracker.takeAbort('p'), undefined, 'the record is consumed');
+  });
+
+  await t.test('a fresh turn forgets an old stop', () => {
+    const tracker = createSubagentTracker();
+    tracker.abort('p', 5000);
+    tracker.clearAbort('p');
+    assert.equal(tracker.takeAbort('p'), undefined);
+  });
+
+  await t.test('a stopped child drops the held turn it was holding open', () => {
+    const tracker = createSubagentTracker();
+    tracker.start(run({}));
+    tracker.defer('p', 1000, 2000);
+    tracker.abort('c', 2500);
+    tracker.end(run({}));
+    const released = tracker.releaseSettled();
+    assert.equal(released.length, 1);
+    assert.equal(released[0].heldAt, 2000, 'the hold time is what a stop is compared against');
+    assert.equal(tracker.abortedSince(released[0].sessionId, released[0].heldAt), true);
+  });
+
+  await t.test('a stop before the hold does not touch a later turn', () => {
+    const tracker = createSubagentTracker();
+    tracker.start(run({}));
+    tracker.abort('c', 500);
+    tracker.defer('p', 1000, 2000);
+    tracker.end(run({}));
+    const released = tracker.releaseSettled();
+    assert.equal(tracker.abortedSince(released[0].sessionId, released[0].heldAt), false);
+  });
+
+  await t.test('a stop in an unrelated tree does not match', () => {
+    const tracker = createSubagentTracker();
+    tracker.start(run({ runId: 'r1', parentSessionId: 'other', id: 'x' }));
+    tracker.abort('x', 3000);
+    assert.equal(tracker.abortedSince('p', 1000), false);
+  });
+
+  await t.test('a grandchild stop still reaches the root', () => {
+    const tracker = createSubagentTracker();
+    tracker.start(run({ runId: 'r1', parentSessionId: 'p', id: 'c' }));
+    tracker.end(run({ runId: 'r1', parentSessionId: 'p', id: 'c' }));
+    tracker.start(run({ runId: 'r2', parentSessionId: 'c', id: 'g' }));
+    tracker.abort('g', 4000);
+    assert.equal(tracker.abortedSince('p', 3000), true);
+  });
 });

@@ -19,6 +19,32 @@ agent 完成一轮回答、等待你介入、或子 agent 完成时，由**操�
 
 会话名来自 Host 的会话摘要（`api-session/added`）与重命名事件（`session/event`），取不到时会自动省略，只显示用时。
 
+## 什么时候才提醒
+
+子 agent 会活过父会话这一轮：continuable 子代理与外部（ACP）激活在父会话 `idle` 之后继续跑。
+所以一轮结束时插件先看**这棵树里还有没有活的 run**：
+
+- 没有 → 立刻提醒（原行为）
+- 还有 → 把这条提醒连同该轮的起始时间一起压住，不再发任何东西
+- 最后一个 run 结束时（`subagent/end`）→ 整棵树清空，补发**一条**提醒，用时按整段算
+
+判定是**传递**的：孙代理还在跑时，即使它所属的子代理 run 已经结束，根会话也不会提醒。
+谱系在 run 结束后仍然保留，正是为了让这种"子 run 已结算、孙 run 还活着"的情况仍然挂在根上。
+
+### 手动停止不提醒
+
+**被停止的轮次一律不提醒。** 会话日志的 `turn/end` 带 `reason.kind`：`aborted` 表示这一轮
+被取消（手动停止、被父代理取消、hook 取消都算），插件把它记在该会话上，等 `agent/status`
+回到 `idle` 时消费并跳过——那一轮并没有完成，而且按停止的人本来就坐在屏幕前。
+
+压住的提醒也会受此影响：如果等待期间这棵子树里有人被停（比如你停掉了还在跑的子 agent），
+补发时发现"子树在压住之后被停过"，就整条丢弃，不再补发。
+
+两种情况会让压住的提醒消失，这是有意的：
+
+- 同一会话又开始了新一轮（`running`）：旧的那条已被新一轮取代，等新一轮自己结束再说
+- 压住期间插件被卸载/应用重启：状态只在内存里，不做持久化
+
 ## 图标
 
 包内自带 `icon.svg`，另附 256px 的 `icon.png`（由 SVG 生成）。各平台的现实情况不同：
@@ -87,8 +113,11 @@ locale: auto   # 或 zh / en
 
 | 事件 | Host 事件 |
 |---|---|
-| 一轮结束 | `agent/status`：`running` → `idle`，插件记录起止时间 |
-| 子 agent 完成 | `subagent/start` 标记子会话 + `agent/status` 结算 |
+| 一轮结束 | `agent/status`：`running` → `idle`，插件记录起止时间；树里还有活 run 时压住 |
+| 手动停止 | `session/event` 的 `turn/end`：`reason.kind === 'aborted'`，该轮不提醒 |
+| 子 agent 开始 | `subagent/start`：`runId` + `parentSessionId` 建立谱系，标记子会话 |
+| 子 agent 结束 | `subagent/end`：移除该 run，整棵树空了就补发被压住的提醒 |
+| 子 agent 完成（会话级） | `subagent/start` 标记子会话 + `agent/status` 结算 |
 | 等待审批 | `approval/request`（waterfall 监听，始终 `return next()`） |
 | 等待回答 | `user-questions/request`（同上） |
 | 会话名 | `api-session/added`、`session/event` |
@@ -99,4 +128,5 @@ locale: auto   # 或 zh / en
 - Windows 的 WinRT Toast 需要已注册的 AppUserModelID；缺失时只能回落到托盘气泡，样式由系统决定。
 - Linux 需要 `libnotify-bin`；纯 CLI 环境没有通知守护进程时不会显示。
 - 会话名依赖会话摘要缓存；插件在某个会话已存在之后才加载时，该会话在被再次公告前的通知会省略会话名。
+- 被压住的提醒只在内存里，应用重启即丢；压住期间若某个 run 永不结束（子 agent 卡死），该会话的结束提醒会一直静默——日志里会打印 `held until subagents settle`。
 - 修改 Host 插件后需要**重启应用**（不是刷新页面）才会加载新的模块。

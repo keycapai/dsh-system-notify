@@ -12,8 +12,12 @@
  * Events (all Host-side, from the Event registry):
  *   - `agent/status` (`idle` after `running`)  -> a turn finished
  *   - `approval/request` / `user-questions/request` -> waiting for the user
- *   - `subagent/start` + `agent/status`        -> a child session finished
+ *   - `subagent/start` / `subagent/end`       -> which children are still live
+ *   - `session/event` (`turn/end`)            -> a stopped turn is never announced
  *   - `api-session/added` / `session/event`    -> session display names
+ *
+ * A turn that ends while its subtree is still working is held, not announced,
+ * and a stopped turn is dropped outright: see `createSubagentTracker`.
  *
  * Settings come from this row's `config` in `cordis.patch.yml`.
  */
@@ -282,6 +286,137 @@ function sessionIdOf(agent) {
   return id === undefined || id === null ? undefined : String(id);
 }
 
+/** Durable direct creator of a published child, from an unknown payload shape. */
+function parentIdOf(info) {
+  if (!info || typeof info !== 'object') return undefined;
+  const direct = info.parentSessionId ?? info.parentId ?? info.parent;
+  if (typeof direct === 'string' || typeof direct === 'number') return String(direct);
+  if (direct && typeof direct === 'object') return sessionIdOf(direct);
+  const nested = info.parentAgent ?? info.parentSession;
+  return sessionIdOf(nested);
+}
+
+/** Identity shared by one run's start/end pair, from an unknown payload shape. */
+function runIdOf(info) {
+  if (!info || typeof info !== 'object') return undefined;
+  const runId = info.runId ?? info.run;
+  if (typeof runId === 'string' && runId !== '') return runId;
+  if (typeof runId === 'number') return String(runId);
+  const childId = childIdOf(info);
+  return childId === undefined ? undefined : `${parentIdOf(info) ?? ''}>${childId}`;
+}
+
+/**
+ * Remembers which published subagent runs are still live under a session.
+ *
+ * A turn can end while the children it spawned keep working (continuable and
+ * external activations outlive the parent's turn), so an ended turn is held in
+ * `defer` until nothing is left running anywhere below that session. Lineage is
+ * kept after a run settles, because a grandchild may outlive the child run that
+ * created it and must still hold the top-level announcement.
+ *
+ * A turn the user stopped must not announce itself at all: `abort` records the
+ * cancellation, and a held turn is dropped when anything in its subtree was
+ * stopped after it was held.
+ */
+export function createSubagentTracker() {
+  const runs = new Map(); // runId -> { parentSessionId, childId }
+  const lineage = new Map(); // child session -> durable parent session
+  const deferred = new Map(); // session -> { startedAt, heldAt } of its ended turn
+  const aborts = new Map(); // session -> when its turn was stopped
+
+  const under = (sessionId, ancestorId) => {
+    let cursor = sessionId;
+    for (let guard = 0; cursor !== undefined && guard < 64; guard += 1) {
+      if (cursor === ancestorId) return true;
+      cursor = lineage.get(cursor);
+    }
+    return false;
+  };
+
+  const remember = (info) => {
+    const childId = childIdOf(info);
+    const parentId = parentIdOf(info);
+    if (childId !== undefined && parentId !== undefined) lineage.set(childId, parentId);
+    return { childId, parentId };
+  };
+
+  const pendingWork = (sessionId) => {
+    if (sessionId === undefined) return false;
+    for (const run of runs.values()) {
+      if (under(run.parentSessionId, sessionId)) return true;
+    }
+    return false;
+  };
+
+  /** True when this session or anything spawned below it was stopped at or after `since`. */
+  const abortedSince = (sessionId, since) => {
+    if (sessionId === undefined) return false;
+    for (const [session, at] of aborts) {
+      if (at < since) continue;
+      if (session === sessionId || under(session, sessionId)) return true;
+    }
+    return false;
+  };
+
+  return {
+    /** Record a published run. */
+    start(info) {
+      const { childId, parentId } = remember(info);
+      const runId = runIdOf(info);
+      if (runId !== undefined) runs.set(runId, { parentSessionId: parentId, childId });
+    },
+    /** Settle a published run, keeping its lineage for late descendants. */
+    end(info) {
+      remember(info);
+      const runId = runIdOf(info);
+      if (runId !== undefined) runs.delete(runId);
+    },
+    /** True while any live run sits anywhere below this session. */
+    pendingWork,
+    /** Hold an ended turn until its subtree settles. */
+    defer(sessionId, startedAt, heldAt = startedAt) {
+      if (sessionId === undefined) return;
+      deferred.set(sessionId, { startedAt, heldAt });
+    },
+    /** Drop a held turn; a newer turn supersedes its announcement. */
+    clearDeferred(sessionId) {
+      deferred.delete(sessionId);
+    },
+    /** Take every held turn whose subtree is now settled. */
+    releaseSettled() {
+      const released = [];
+      for (const [sessionId, turn] of deferred) {
+        if (pendingWork(sessionId)) continue;
+        deferred.delete(sessionId);
+        released.push({ sessionId, startedAt: turn.startedAt, heldAt: turn.heldAt });
+      }
+      return released;
+    },
+    /** Held turns that have not been announced yet. */
+    held() {
+      return [...deferred.keys()];
+    },
+    /** Record that this session's turn was stopped rather than finished. */
+    abort(sessionId, at) {
+      if (sessionId === undefined) return;
+      aborts.set(sessionId, at);
+    },
+    /** Consume the stop record for a session; returns when it was stopped. */
+    takeAbort(sessionId) {
+      const at = aborts.get(sessionId);
+      aborts.delete(sessionId);
+      return at;
+    },
+    /** Forget a stale stop record; a fresh turn supersedes it. */
+    clearAbort(sessionId) {
+      aborts.delete(sessionId);
+    },
+    /** True when this session or anything spawned below it was stopped at or after `since`. */
+    abortedSince,
+  };
+}
+
 export function apply(ctx, config) {
   const settings = readSettings(config);
   if (!settings.enabled) {
@@ -293,6 +428,7 @@ export function apply(ctx, config) {
   const titles = new Map();
   const runningSince = new Map();
   const children = new Set();
+  const tracker = createSubagentTracker();
   let lastNeedsYouAt = 0;
 
   const sessionName = (sessionId) => {
@@ -313,6 +449,20 @@ export function apply(ctx, config) {
     });
   };
 
+  /** Announce one ended turn, unless it is filtered out or too short. */
+  const announce = (sessionId, startedAt) => {
+    const elapsedMs = Date.now() - startedAt;
+    const isChild = children.has(sessionId);
+    if (isChild ? !settings.subagentDone : !settings.turnDone) return;
+    if (elapsedMs < settings.thresholdMs) {
+      log('skipped below threshold:', formatElapsed(elapsedMs));
+      return;
+    }
+    const detail = interpolate(texts.elapsed, { time: formatElapsed(elapsedMs) });
+    const used = send(isChild ? texts.subagent : texts.turn, sessionId, detail);
+    log('notified', isChild ? 'subagent' : 'turn', formatElapsed(elapsedMs), 'via', used);
+  };
+
   const remember = (summary) => {
     if (!summary || typeof summary !== 'object') return;
     const id = summary.id ?? summary.sessionId;
@@ -326,11 +476,19 @@ export function apply(ctx, config) {
       // Session display names, so a banner can say which session it is about.
       ctx.on('api-session/added', (summary) => remember(summary)),
 
-      // A renamed session keeps its new title; the durable event carries it.
+      // Session facts: the display title, and whether a turn was stopped.
       ctx.on('session/event', (session, event) => {
         if (!event || typeof event !== 'object') return;
-        if (event.type !== 'session/title' && event.type !== 'session/renamed') return;
         const id = sessionIdOf(session);
+        if (event.type === 'turn/end') {
+          // A stopped turn never finished; its announcement must not claim it did.
+          if (id !== undefined && event.reason && event.reason.kind === 'aborted') {
+            tracker.abort(id, Date.now());
+            log('turn stopped; announcement suppressed');
+          }
+          return;
+        }
+        if (event.type !== 'session/title' && event.type !== 'session/renamed') return;
         const title = event.title ?? (event.data && event.data.title);
         if (id !== undefined && typeof title === 'string' && title.trim() !== '') {
           titles.set(id, title.trim());
@@ -343,28 +501,51 @@ export function apply(ctx, config) {
         if (sessionId === undefined) return;
         if (payload.status === 'running') {
           if (!runningSince.has(sessionId)) runningSince.set(sessionId, Date.now());
+          // A fresh turn supersedes anything held for or recorded against the previous one.
+          tracker.clearDeferred(sessionId);
+          tracker.clearAbort(sessionId);
           return;
         }
         if (payload.status !== 'idle') return;
         const startedAt = runningSince.get(sessionId);
         if (startedAt === undefined) return;
         runningSince.delete(sessionId);
-        const elapsedMs = Date.now() - startedAt;
-        const isChild = children.has(sessionId);
-        if (isChild ? !settings.subagentDone : !settings.turnDone) return;
-        if (elapsedMs < settings.thresholdMs) {
-          log('skipped below threshold:', formatElapsed(elapsedMs));
+        // The user stopped this turn: they are already watching, and nothing
+        // finished, so a banner would be wrong on both counts.
+        if (tracker.takeAbort(sessionId) !== undefined) {
+          log('skipped: turn was stopped');
           return;
         }
-        const detail = interpolate(texts.elapsed, { time: formatElapsed(elapsedMs) });
-        const used = send(isChild ? texts.subagent : texts.turn, sessionId, detail);
-        log('notified', isChild ? 'subagent' : 'turn', formatElapsed(elapsedMs), 'via', used);
+        // Children outlive the parent's turn: stay silent until the whole
+        // subtree settles, then announce once with the total elapsed time.
+        if (tracker.pendingWork(sessionId)) {
+          tracker.defer(sessionId, startedAt, Date.now());
+          log('held until subagents settle:', formatElapsed(Date.now() - startedAt));
+          return;
+        }
+        announce(sessionId, startedAt);
       }),
 
-      // A published child settled: remember which sessions are children.
+      // A published child appeared: remember the child and its creator.
       ctx.on('subagent/start', (info) => {
+        tracker.start(info);
         const id = childIdOf(info);
         if (id !== undefined) children.add(id);
+      }),
+
+      // A published child settled. Once nothing runs below a session any more,
+      // its held announcement goes out, timed from when that turn started.
+      ctx.on('subagent/end', (info) => {
+        tracker.end(info);
+        for (const released of tracker.releaseSettled()) {
+          // A subtree the user stopped on the way out is not a finished turn.
+          if (tracker.abortedSince(released.sessionId, released.heldAt)) {
+            log('released turn dropped: subtree was stopped');
+            continue;
+          }
+          log('released after subagents settled');
+          announce(released.sessionId, released.startedAt);
+        }
       }),
 
       // The agent is blocked on a human decision. Waterfall: always continue.
